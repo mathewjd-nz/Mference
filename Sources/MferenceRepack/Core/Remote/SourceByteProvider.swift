@@ -17,6 +17,8 @@ public final class HTTPRangeSourceByteProvider: SourceByteProvider {
     private let remote: HuggingFaceRemoteSource
     private let files: [String: RemoteFileInfo]
     private let writeTileBytes: Int
+    /// Range requests kept in flight during a remote copy.
+    public static let prefetchDepth = 4
 
     public init(remote: HuggingFaceRemoteSource,
                 files: [String: RemoteFileInfo],
@@ -52,88 +54,122 @@ public final class HTTPRangeSourceByteProvider: SourceByteProvider {
         defer { outputFDs.values.forEach { close($0) } }
         var downloaded: UInt64 = 0
 
-        for copy in copies where !completedRangeIDs.contains(copy.id) {
-            try Task.checkCancellation()
+        // Keep `prefetchDepth` range requests in flight so each request's
+        // redirect, TLS and first-byte latency overlaps the others. One more
+        // temporary file than the depth means a new download never reuses the
+        // file of the range being processed.
+        // Progress is reported from this loop only, so callers that cancel
+        // from the progress callback cancel this task, not the prefetch.
+        let pending = copies.filter { !completedRangeIDs.contains($0.id) }
+        let remote = self.remote
+        let slots = Self.prefetchDepth + 1
+        func startDownload(_ index: Int) throws
+            -> Task<(TemporaryRangeFile, [RepackAudit.RemoteRetryRecord]), Error> {
+            let copy = pending[index]
             guard let info = files[copy.shardID] else {
                 throw RepackError.configurationInvalid(
                     detail: "missing remote info for \(copy.shardID)")
             }
-            if try Posix.entryKind(temporaryPath) != .absent {
-                try FileManager.default.removeItem(atPath: temporaryPath)
+            let slot = index % slots
+            let path = slot == 0 ? temporaryPath : temporaryPath + ".\(slot)"
+            if try Posix.entryKind(path) != .absent {
+                try FileManager.default.removeItem(atPath: path)
             }
-            let base = downloaded
-            let temporary = try await remote.downloadRangeToTempFile(
-                filename: copy.shardID,
-                info: info,
-                offset: copy.sourceOffset,
-                length: Int(copy.size),
-                targetPath: temporaryPath,
-                progress: { bytes in progress(base + bytes) },
-                audit: audit)
-
-            audit.remoteRangeRequests += 1
-            audit.remoteBytesDownloaded += temporary.byteCount
-            audit.largestRemoteTransferBytes = max(
-                audit.largestRemoteTransferBytes,
-                Int(temporary.byteCount))
-            let (nextDownloaded, downloadedOverflow) = downloaded
-                .addingReportingOverflow(temporary.byteCount)
-            guard !downloadedOverflow else {
-                throw RepackError.configurationInvalid(
-                    detail: "downloaded byte total overflows UInt64")
+            return Task {
+                let retries = RepackAudit()
+                let temporary = try await remote.downloadRangeToTempFile(
+                    filename: copy.shardID,
+                    info: info,
+                    offset: copy.sourceOffset,
+                    length: Int(copy.size),
+                    targetPath: path,
+                    audit: retries)
+                return (temporary, retries.remoteRetries)
             }
-            downloaded = nextDownloaded
-            progress(downloaded)
+        }
+        var inFlight = try (0..<min(Self.prefetchDepth, pending.count)).map(startDownload)
 
-            let sourceFD = try Posix.openReadNoFollow(temporary.path)
-            var touched = Set<String>()
-            do {
-                for destination in copy.destinations {
-                    let destinationFD: Int32
-                    if let existing = outputFDs[destination.destinationPath] {
-                        destinationFD = existing
-                    } else {
-                        destinationFD = try Posix.openExistingRW(
-                            destination.destinationPath)
-                        outputFDs[destination.destinationPath] = destinationFD
+        do {
+            for (index, copy) in pending.enumerated() {
+                try Task.checkCancellation()
+                let (temporary, retries) = try await inFlight.removeFirst().value
+                if index + Self.prefetchDepth < pending.count {
+                    inFlight.append(try startDownload(index + Self.prefetchDepth))
+                }
+                for retry in retries {
+                    audit.recordRemoteRetry(label: retry.label, attempt: retry.attempt,
+                                            detail: retry.detail)
+                }
+
+                audit.remoteRangeRequests += 1
+                audit.remoteBytesDownloaded += temporary.byteCount
+                audit.largestRemoteTransferBytes = max(
+                    audit.largestRemoteTransferBytes,
+                    Int(temporary.byteCount))
+                let (nextDownloaded, downloadedOverflow) = downloaded
+                    .addingReportingOverflow(temporary.byteCount)
+                guard !downloadedOverflow else {
+                    throw RepackError.configurationInvalid(
+                        detail: "downloaded byte total overflows UInt64")
+                }
+                downloaded = nextDownloaded
+                progress(downloaded)
+
+                let sourceFD = try Posix.openReadNoFollow(temporary.path)
+                var touched = Set<String>()
+                do {
+                    for destination in copy.destinations {
+                        let destinationFD: Int32
+                        if let existing = outputFDs[destination.destinationPath] {
+                            destinationFD = existing
+                        } else {
+                            destinationFD = try Posix.openExistingRW(
+                                destination.destinationPath)
+                            outputFDs[destination.destinationPath] = destinationFD
+                        }
+                        touched.insert(destination.destinationPath)
+                        try copyBytes(
+                            sourceFD: sourceFD,
+                            sourcePath: temporary.path,
+                            destinationFD: destinationFD,
+                            destinationPath: destination.destinationPath,
+                            sourceOffset: destination.sourceOffset - copy.sourceOffset,
+                            destinationOffset: destination.destinationOffset,
+                            size: destination.size,
+                            transform: destination.transform,
+                            scratch: scratch,
+                            audit: audit)
                     }
-                    touched.insert(destination.destinationPath)
-                    try copyBytes(
-                        sourceFD: sourceFD,
-                        sourcePath: temporary.path,
-                        destinationFD: destinationFD,
-                        destinationPath: destination.destinationPath,
-                        sourceOffset: destination.sourceOffset - copy.sourceOffset,
-                        destinationOffset: destination.destinationOffset,
-                        size: destination.size,
-                        transform: destination.transform,
-                        scratch: scratch,
-                        audit: audit)
+                    close(sourceFD)
+                } catch {
+                    close(sourceFD)
+                    throw error
                 }
-                close(sourceFD)
-            } catch {
-                close(sourceFD)
-                throw error
-            }
 
-            try Task.checkCancellation()
-            for path in touched {
-                if let descriptor = outputFDs[path] {
-                    try Posix.fsync(descriptor, path: path)
+                try Task.checkCancellation()
+                for path in touched {
+                    if let descriptor = outputFDs[path] {
+                        try Posix.fsync(descriptor, path: path)
+                    }
                 }
+                let digest = try Self.destinationDigest(
+                    copy,
+                    partialDirectory: partialDirectory,
+                    scratch: scratch)
+                try commit(RemoteCompletedRange(
+                    id: copy.id,
+                    destinationDigest: digest,
+                    sourceBytes: copy.size,
+                    destinationBytes: try copy.destinationByteCount()))
+                progress(downloaded)
+                try? FileManager.default.removeItem(atPath: temporary.path)
+                try Task.checkCancellation()
             }
-            let digest = try Self.destinationDigest(
-                copy,
-                partialDirectory: partialDirectory,
-                scratch: scratch)
-            try commit(RemoteCompletedRange(
-                id: copy.id,
-                destinationDigest: digest,
-                sourceBytes: copy.size,
-                destinationBytes: try copy.destinationByteCount()))
-            progress(downloaded)
-            try? FileManager.default.removeItem(atPath: temporary.path)
-            try Task.checkCancellation()
+        } catch {
+            // Cancelling does not stop a request already in flight; wait for it.
+            inFlight.forEach { $0.cancel() }
+            for task in inFlight { _ = try? await task.value }
+            throw error
         }
     }
 

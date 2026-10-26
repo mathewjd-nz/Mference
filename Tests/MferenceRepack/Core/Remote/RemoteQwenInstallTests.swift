@@ -107,7 +107,7 @@ extension RemotePayloadCopyTests {
           $0[downloaded, default: 0] += 1
           return $0[downloaded] ?? 0
         }
-        if count == 3 {
+        if count == 2 {
           withUnsafeCurrentTask { $0?.cancel() }
         }
       }

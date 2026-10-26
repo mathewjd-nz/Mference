@@ -10,7 +10,7 @@ public struct RemoteDownloadSessionPolicy: Sendable, Equatable {
     public init(requestTimeoutSeconds: TimeInterval = 300,
                 resourceTimeoutSeconds: TimeInterval = 7 * 24 * 60 * 60,
                 waitsForConnectivity: Bool = true,
-                maximumConnectionsPerHost: Int = 1,
+                maximumConnectionsPerHost: Int = HTTPRangeSourceByteProvider.prefetchDepth,
                 maximumRedirects: Int = 5) {
         self.requestTimeoutSeconds = requestTimeoutSeconds
         self.resourceTimeoutSeconds = resourceTimeoutSeconds

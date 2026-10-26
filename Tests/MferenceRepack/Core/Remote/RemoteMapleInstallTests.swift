@@ -143,7 +143,13 @@ extension RemotePayloadCopyTests {
     ).run()
 
     let after = maplePayloadRanges(startingAt: sourceStart)
-    #expect(after.dropFirst(before.count).allSatisfy { !before.contains($0) })
+    // Only ranges prefetched before the cancel, never a committed one, are fetched again.
+    let repeated = after.dropFirst(before.count).filter { before.contains($0) }
+    #expect(repeated.count <= HTTPRangeSourceByteProvider.prefetchDepth)
+    // Ranges commit in source-offset order, so the committed one has the lowest offset.
+    let offset = { (range: String) in UInt64(range.split(separator: "=")[1].split(separator: "-")[0]) ?? 0 }
+    let committed = before.min { offset($0) < offset($1) }
+    #expect(!repeated.contains { $0 == committed })
   }
 }
 

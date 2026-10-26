@@ -156,7 +156,7 @@ extension RemotePayloadCopyTests {
                 outputDir: output, session: fakeHFSession())).run { progress in
                 guard case .copyingPayload(_, let downloaded, _) = progress, downloaded > 0 else { return }
                 let count = seen.withLock { $0[downloaded, default: 0] += 1; return $0[downloaded]! }
-                if count == 3 { withUnsafeCurrentTask { $0?.cancel() } }
+                if count == 2 { withUnsafeCurrentTask { $0?.cancel() } }
             }
         }
         await #expect(throws: CancellationError.self) { _ = try await task.value }

@@ -236,7 +236,10 @@ extension RemotePayloadCopyTests {
             try await firstRun.value
         }
         #expect(firstCommits.withLock { $0.map(\.id) } == ["range-00000000"])
-        #expect(FakeHFURLProtocol.requestedRanges["source.bin"] == ["bytes=0-3"])
+        // The second range may already be prefetched when the first commit cancels.
+        let firstRequests = FakeHFURLProtocol.requestedRanges["source.bin"] ?? []
+        #expect(firstRequests.contains("bytes=0-3"))
+        #expect(firstRequests.count <= 2)
 
         let resumedCommits = Mutex<[RemoteCompletedRange]>([])
         try await transformProvider(
@@ -254,7 +257,7 @@ extension RemotePayloadCopyTests {
 
         #expect(resumedCommits.withLock { $0.map(\.id) } == ["range-00000001"])
         #expect(FakeHFURLProtocol.requestedRanges["source.bin"]
-            == ["bytes=0-3", "bytes=4-7"])
+            == firstRequests + ["bytes=4-7"])
         let expected: [UInt8] = [
             0x10, 0x32, 0x23, 0x01, 0x32, 0x10, 0x01, 0x23,
             0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33, 0x33,
