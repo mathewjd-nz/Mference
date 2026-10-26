@@ -30,7 +30,7 @@ repack_arguments=()
 # nothing while one exists — and never terminates one.
 model_process_pattern='(^|/)(MferenceServer|MferenceCLI|MferenceRepack|MferencePackageTests|swiftpm-testing-helper|mlx_lm|mlx-lm)( |$)'
 
-script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
+script_directory="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && /bin/pwd -P)"
 repository_root="$script_directory"
 build_path="$repository_root/.build"
 data_directory="$HOME/Library/Application Support/Mference/open-webui"
