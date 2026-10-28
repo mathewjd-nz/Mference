@@ -86,6 +86,11 @@ public struct Args: Equatable, Sendable {
     public var kvTopKPages: Int
     /// Resident pool per full-attention layer in pages; nil = auto by RAM.
     public var kvPoolPages: Int?
+    /// Teacher-forced scoring (`--score-reference`): reference continuation
+    /// text, JSONL output path, and the reference-token cap. Nil = off.
+    public var scoreReference: String? = nil
+    public var scoreOut: String? = nil
+    public var scoreMaxTokens: Int = 128
 
     public init(model: String,
                 prompt: String? = nil,
@@ -258,6 +263,13 @@ extension Args {
       --reasoning-effort <mode>  Gemma 4 / Qwen chat: xhigh, medium, low,
                                 or none. Gemma 4 and Qwen 3.6 use binary
                                 on/off aliases. Not applied to raw prompts.
+      --score-reference <file>  Score this reference continuation of
+                                --prompt teacher-forced through the decode
+                                path instead of generating.
+      --score-out <file>        JSONL output of --score-reference with one line
+                                per token (nll, argmax, top-32 logprobs)
+                                and a summary line.
+      --score-max-tokens <int>  Reference tokens scored (default 128).
       --quiet                   Suppress the timing footer.
       --help                    Show this message.
     """
@@ -296,6 +308,9 @@ extension Args {
         var kvTopKPages = 60
         var kvPoolPages: Int? = nil
         var reasoningEffort: QwenReasoningEffort?
+        var scoreReference: String?
+        var scoreOut: String?
+        var scoreMaxTokens = 128
 
         var index = 0
         while index < argv.count {
@@ -471,6 +486,16 @@ extension Args {
                 rdadvise = value
             case "--stop":
                 stops.append(try takeValue(argv, &index, flag: flag))
+            case "--score-reference":
+                scoreReference = try takeValue(argv, &index, flag: flag)
+            case "--score-out":
+                scoreOut = try takeValue(argv, &index, flag: flag)
+            case "--score-max-tokens":
+                let value = try takeValue(argv, &index, flag: flag)
+                guard let parsed = Int(value), parsed > 0 else {
+                    throw ArgsError.invalidValue(flag: flag, value: value)
+                }
+                scoreMaxTokens = parsed
             default:
                 throw ArgsError.unknownFlag(flag)
             }
@@ -498,6 +523,12 @@ extension Args {
         }
         if showReasoning && !chat {
             throw ArgsError.invalidValue(flag: "--show-reasoning", value: "requires --chat")
+        }
+        if (scoreReference != nil) != (scoreOut != nil) {
+            throw ArgsError.requiredMissing(scoreReference == nil ? "--score-reference" : "--score-out")
+        }
+        if scoreReference != nil && prompt == nil {
+            throw ArgsError.invalidValue(flag: "--score-reference", value: "requires --prompt")
         }
         if temperature > 0, topK == nil, let topP, topP < 1 {
             throw ArgsError.invalidValue(
@@ -535,6 +566,9 @@ extension Args {
                     kvPoolPages: kvPoolPages,
                     reasoningEffort: reasoningEffort)
         result.omittedSamplingOptions = Set(SamplingOption.allCases).subtracting(providedSamplingOptions)
+        result.scoreReference = scoreReference
+        result.scoreOut = scoreOut
+        result.scoreMaxTokens = scoreMaxTokens
         return result
     }
 

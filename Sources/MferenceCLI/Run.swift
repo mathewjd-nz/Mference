@@ -68,7 +68,9 @@ public func run(args: Args,
             expertCacheSlots: expertStreaming.configSlots,
             rdadvisePolicy: RDAdvicePolicyMode.parse(args.rdadvise),
             prefillChunkTokens: prefillChunkTokens,
-            forceLogitsHead: !config.isPureGreedy,
+            // Scoring reads the full logits buffer, which the fused greedy
+            // head never writes.
+            forceLogitsHead: !config.isPureGreedy || args.scoreReference != nil,
             useMapleFlashHead: args.flashHead,
             kvPagedPolicy: kvPagedPolicy(for: args),
             kvTopKPages: args.kvTopKPages,
@@ -94,6 +96,35 @@ public func run(args: Args,
         let scratch = try RawCompletionScratch(context: context,
                                                vocab: model.config.vocabSize,
                                                logitSoftcap: Float(model.config.finalLogitSoftcap))
+        if let referencePath = args.scoreReference, let outPath = args.scoreOut {
+            let text = try String(contentsOfFile: referencePath, encoding: .utf8)
+            let referenceIds = Array(tokenizer.encode(text, addBOS: false).prefix(args.scoreMaxTokens))
+            guard !referenceIds.isEmpty else { return errored(stderr, "empty score reference", 2) }
+            guard promptIds.count + referenceIds.count <= args.maxContext else {
+                return errored(stderr, "context overflow: prompt \(promptIds.count) + reference "
+                               + "\(referenceIds.count) exceeds maxContext \(args.maxContext)", 2)
+            }
+            guard FileManager.default.createFile(atPath: outPath, contents: nil),
+                  let out = FileHandle(forWritingAtPath: outPath) else {
+                return errored(stderr, "cannot write \(outPath)", 1)
+            }
+            defer { try? out.close() }
+            let start = Date()
+            let summary = try await scoreReference(
+                producer: runner, tokenizer: tokenizer, promptIds: promptIds,
+                referenceIds: referenceIds, context: context, scratch: scratch,
+                prefillConfig: forwardRuntime.prefillConfig, vocab: model.config.vocabSize,
+                softcap: Float(model.config.finalLogitSoftcap), out: out)
+            if !args.quiet {
+                let footer = "[score prompt=\(promptIds.count)tok reference=\(summary.tokens)tok "
+                    + "mean_nll=\(String(format: "%.6f", summary.meanNLL)) "
+                    + "ppl=\(String(format: "%.4f", summary.perplexity)) "
+                    + "argmax_rate=\(String(format: "%.4f", summary.argmaxRate)) "
+                    + "seconds=\(String(format: "%.2f", Date().timeIntervalSince(start)))]\n"
+                stderr.write(Data(footer.utf8))
+            }
+            return RunResult(exitCode: 0)
+        }
         let startsInThinking = tokenizer.startsInThinking(
             reasoningEffort: args.reasoningEffort, promptIDs: promptIds)
         let decoder = args.messagesFile != nil && (tokenizer.usesSourceTemplate(reasoningEffort: args.reasoningEffort) || startsInThinking)
