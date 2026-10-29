@@ -11,9 +11,9 @@ import Foundation
 /// model, so every prefetch mode stays byte-identical with it on.
 ///
 /// Columns (tab-separated):
-///   position  token  layer  ids  weights  hits  misses  pred_next
-/// `ids`/`pred_next` are comma-separated expert ids; `weights` is the matching
-/// gate weight per ranked id. `misses` are the 0-based **rank positions**
+///   position  token  layer  ids  weights  hits  misses  pred_next  pred_next_w
+/// `ids`/`pred_next` are comma-separated expert ids; `weights`/`pred_next_w`
+/// are the matching gate weights. `misses` are the 0-based **rank positions**
 /// (0..<topK, in `ids`/`weights` order) whose expert was not resident and so
 /// demanded an SSD read; `hits` is the count that were resident.
 /// `@unchecked Sendable`: every access to `handle`/`lock` is serialized by
@@ -45,13 +45,14 @@ final class ExpertTraceLogger: @unchecked Sendable {
     /// guess at the *next* layer's set (empty when no prediction exists).
     func record(position: Int, token: Int32, layer: Int,
                 experts: [Int], weights: [Float],
-                misses: [Int], predicted: [Int]) {
+                misses: [Int], predicted: [Int], predWeights: [Float]) {
         let ids = experts.map(String.init).joined(separator: ",")
         let ws = weights.map { String(format: "%.5f", $0) }.joined(separator: ",")
         let ms = misses.map(String.init).joined(separator: ",")
         let ps = predicted.map(String.init).joined(separator: ",")
+        let pw = predWeights.map { String(format: "%.5f", $0) }.joined(separator: ",")
         let hits = experts.count - misses.count
-        append("\(position)\t\(token)\t\(layer)\t\(ids)\t\(ws)\t\(hits)\t\(ms)\t\(ps)\n")
+        append("\(position)\t\(token)\t\(layer)\t\(ids)\t\(ws)\t\(hits)\t\(ms)\t\(ps)\t\(pw)\n")
     }
 
     /// Flush and close; call from a decode reset so a capture is complete even

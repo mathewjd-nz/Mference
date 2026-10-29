@@ -22,9 +22,11 @@ final class SpeculativeRouterDSV4 {
     /// Predicted expert ids, `topK` x UInt32. Read by the CPU on the router
     /// signal.
     let predictedIndices: MTLBuffer
-    /// The select kernel writes gate weights alongside the indices; the
-    /// prediction never uses them, but the kernel contract needs the buffer.
-    private let discardedWeights: MTLBuffer
+    /// The select kernel writes gate weights alongside the indices, in the
+    /// same order as `predictedIndices`. The prediction never uses them, but
+    /// the kernel contract needs the buffer, and the order gives the prefetch
+    /// cutoff a confidence rank per predicted expert.
+    let predictedWeights: MTLBuffer
 
     init(context: MetalContext,
          numExperts: UInt32,
@@ -59,7 +61,7 @@ final class SpeculativeRouterDSV4 {
         indices.label = "pilot_router_indices"
         self.logits = logits
         self.predictedIndices = indices
-        self.discardedWeights = weights
+        self.predictedWeights = weights
     }
 
     /// Encodes the lookahead GEMV + top-k. Must be encoded *before* the router
@@ -95,7 +97,7 @@ final class SpeculativeRouterDSV4 {
             encoder.setBuffer(logits, offset: 0, index: 0)
             encoder.setBuffer(correctionBias, offset: correctionBiasOffset, index: 1)
             encoder.setBuffer(predictedIndices, offset: 0, index: 2)
-            encoder.setBuffer(discardedWeights, offset: 0, index: 3)
+            encoder.setBuffer(predictedWeights, offset: 0, index: 3)
             encoder.setBytes(&expertCount, length: MemoryLayout<UInt32>.stride, index: 4)
             encoder.setBytes(&scale, length: MemoryLayout<Float>.stride, index: 5)
             encoder.dispatchThreadgroups(

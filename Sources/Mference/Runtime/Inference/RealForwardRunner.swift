@@ -610,6 +610,10 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// hash table) at the current layer's router wake, consumed by
     /// `issueSpeculativePrefetch`.
     private var pilotPrediction: (layer: Int, experts: [Int])?
+    /// The scout's gate weight per predicted expert, aligned with
+    /// `pilotPrediction.experts`; empty when the prediction is hash-exact or
+    /// absent. Gives the prefetch cutoff a confidence rank.
+    private var pilotPredictionWeights: [Float] = []
 
     public convenience init(model: Model, context: MetalContext, maxContext: Int,
                             runtimeConfiguration: RuntimeConfiguration = .production) throws {
@@ -1438,15 +1442,18 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
     /// bypass the GEMV entirely (exact from the token id).
     private func capturePilotPrediction(nextLayer: Int, token: Int32, gemvEncoded: Bool) {
         pilotPrediction = nil
+        pilotPredictionWeights = []
         guard speculativePrefetchMode == .pilot || speculativePrefetchMode == .shadow, nextLayer < cfg.numLayers else { return }
         if let hashed = hashRoutedExperts(layer: nextLayer, token: token) {
             pilotPrediction = (nextLayer, hashed)
             return
         }
-        guard gemvEncoded, let buffer = pilotRouter?.predictedIndices else { return }
-        let ptr = buffer.contents().assumingMemoryBound(to: UInt32.self)
+        guard gemvEncoded, let router = pilotRouter else { return }
+        let ptr = router.predictedIndices.contents().assumingMemoryBound(to: UInt32.self)
         let cap = cfg.numExperts - 1
         pilotPrediction = (nextLayer, (0..<cfg.topKExperts).map { min(Int(ptr[$0]), cap) })
+        let wptr = router.predictedWeights.contents().assumingMemoryBound(to: Float16.self)
+        pilotPredictionWeights = (0..<cfg.topKExperts).map { Float(wptr[$0]) }
     }
 
     private func ensurePilotRouter() -> SpeculativeRouterDSV4? {
@@ -5687,11 +5694,13 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
                 let wPtr = outWeights.contents().bindMemory(to: Float16.self,
                                                            capacity: cfg.topKExperts)
                 let weights = (0..<cfg.topKExperts).map { Float(wPtr[$0]) }
-                let predictedNext = (pilotPrediction?.layer == L + 1)
-                    ? pilotPrediction!.experts : []
+                let hasPred = pilotPrediction?.layer == L + 1
+                let predictedNext = hasPred ? pilotPrediction!.experts : []
+                let predictedWeights = hasPred ? pilotPredictionWeights : []
                 trace.record(position: position, token: token, layer: L,
                              experts: experts, weights: weights,
-                             misses: plannedFetch.misses, predicted: predictedNext)
+                             misses: plannedFetch.misses, predicted: predictedNext,
+                             predWeights: predictedWeights)
             }
             var phase1HitCB: MTLCommandBuffer?
             var phase1HitSlots: [UInt32] = []
