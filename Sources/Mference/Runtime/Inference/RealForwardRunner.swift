@@ -5680,6 +5680,19 @@ public final class RealForwardRunner: ChunkedPrefillRunner, ContextWindowReporti
             else {
                 throw ModelError.routedExpertPlanUnavailable(layer: L)
             }
+            // Read-only, env-gated capture of this token's routing (nil unless
+            // `MFERENCE_TRACE_EXPERTS` is set). Reads buffers the decode loop
+            // has already produced; never feeds the model.
+            if let trace = ExpertTraceLogger.shared {
+                let wPtr = outWeights.contents().bindMemory(to: Float16.self,
+                                                           capacity: cfg.topKExperts)
+                let weights = (0..<cfg.topKExperts).map { Float(wPtr[$0]) }
+                let predictedNext = (pilotPrediction?.layer == L + 1)
+                    ? pilotPrediction!.experts : []
+                trace.record(position: position, token: token, layer: L,
+                             experts: experts, weights: weights,
+                             misses: plannedFetch.misses, predicted: predictedNext)
+            }
             var phase1HitCB: MTLCommandBuffer?
             var phase1HitSlots: [UInt32] = []
             var phase1MissSlots: [UInt32] = []
