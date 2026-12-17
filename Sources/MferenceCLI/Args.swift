@@ -53,6 +53,10 @@ public struct Args: Equatable, Sendable {
     public var systemPrompt: String?
     public var reusePrefix: Bool
     public var showReasoning: Bool
+    /// Offline scoring mode: compute the model's mean negative log-likelihood
+    /// and perplexity over the encoded prompt instead of generating. This is
+    /// the quality harness the expert-streaming work needs; it decodes nothing.
+    public var score: Bool
     public var shadowBudget: Int?
     public var maxNew: Int
     public var maxContext: Int
@@ -94,6 +98,7 @@ public struct Args: Equatable, Sendable {
                 systemPrompt: String? = nil,
                 reusePrefix: Bool = false,
                 showReasoning: Bool = false,
+                score: Bool = false,
                 shadowBudget: Int? = nil,
                 maxNew: Int = 1_024,
                 maxContext: Int = 4096,
@@ -125,6 +130,7 @@ public struct Args: Equatable, Sendable {
         self.systemPrompt = systemPrompt
         self.reusePrefix = reusePrefix
         self.showReasoning = showReasoning
+        self.score = score
         self.shadowBudget = shadowBudget
         self.maxNew = maxNew
         self.maxContext = maxContext
@@ -259,6 +265,9 @@ extension Args {
                                 or none. Gemma 4 and Qwen 3.6 use binary
                                 on/off aliases. Not applied to raw prompts.
       --quiet                   Suppress the timing footer.
+      --score                   Score the encoded prompt instead of
+                                generating: print mean negative log-likelihood
+                                and perplexity (quality harness, no decode).
       --help                    Show this message.
     """
 
@@ -287,6 +296,7 @@ extension Args {
         var seed: UInt64?
         var stops: [String] = []
         var quiet = false
+        var score = false
         var expertCacheSlots = ExpertCacheSlotChoice.auto
         var rdadvise = "off"
         var prefillChunk = PrefillChunkChoice.auto
@@ -323,6 +333,9 @@ extension Args {
                 index += 1
             case "--show-reasoning":
                 showReasoning = true
+                index += 1
+            case "--score":
+                score = true
                 index += 1
             case "--system":
                 let value = try takeValue(argv, &index, flag: flag)
@@ -511,6 +524,7 @@ extension Args {
                     systemPrompt: systemPrompt,
                     reusePrefix: reusePrefix,
                     showReasoning: showReasoning,
+                    score: score,
                     shadowBudget: shadowBudget,
                     maxNew: maxNew,
                     maxContext: maxContext,

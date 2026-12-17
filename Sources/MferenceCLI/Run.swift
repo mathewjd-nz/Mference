@@ -16,6 +16,9 @@ public struct RunResult: Equatable, Sendable {
 public func run(args: Args,
                 stdout: FileHandle = .standardOutput,
                 stderr: FileHandle = .standardError) async -> RunResult {
+    if args.score {
+        return await runScore(args: args, stdout: stdout, stderr: stderr)
+    }
     if args.chat {
         return await runChat(args: args, stdout: stdout, stderr: stderr)
     }
@@ -311,6 +314,115 @@ public func run(args: Args,
 private func errored(_ stderr: FileHandle, _ message: String, _ code: Int32) -> RunResult {
     stderr.write(Data("error: \(message)\n".utf8))
     return RunResult(exitCode: code)
+}
+
+/// Offline scoring mode (`--score`): run the model over the encoded prompt and
+/// report mean negative log-likelihood and perplexity, decoding nothing. This
+/// is the matter-stream quality harness. Run it at two `--expert-cache-slots`
+/// values and the numbers must match: the streaming path is documented as
+/// byte-identical at every slot count, and scoring reads the *given* token's
+/// probability, so any divergence is a quality leak that the text-level
+/// identity check could hide behind a repeated phrase.
+private func runScore(args: Args,
+                      stdout: FileHandle,
+                      stderr: FileHandle) async -> RunResult {
+    do {
+        let modelURL = URL(fileURLWithPath: args.model)
+        let expertStreaming = try resolveExpertStreaming(args.expertCacheSlots,
+                                                         modelURL: modelURL)
+        let tokenizer = try await MFTokenizer.load(forModelDirectory: modelURL)
+        let promptIds: [Int32]
+        if let rawPrompt = args.prompt {
+            promptIds = tokenizer.encode(rawPrompt, addBOS: true)
+        } else if let messagesFile = args.messagesFile {
+            let data = try Data(contentsOf: URL(fileURLWithPath: messagesFile),
+                                options: [.mappedIfSafe])
+            let rows = try JSONDecoder().decode([MessageJSON].self, from: data)
+            let messages = try rows.map { row -> MFTokenizer.Message in
+                guard let role = MFTokenizer.Role(rawValue: row.role) else {
+                    throw MFTokenizerError.invalidChatTemplate("unsupported role \(row.role)")
+                }
+                return MFTokenizer.Message(role: role, content: row.content,
+                                           reasoningContent: row.reasoning_content)
+            }
+            promptIds = try tokenizer.encodeChat(messages: messages, reasoningEffort: args.reasoningEffort)
+        } else {
+            return errored(stderr, "one of --prompt or --messages-file is required", 2)
+        }
+        guard promptIds.count >= 2 else {
+            return errored(stderr, "scoring needs at least two prompt tokens", 2)
+        }
+        guard promptIds.count < args.maxContext else {
+            return errored(
+                stderr,
+                "context overflow: prompt \(promptIds.count) reaches maxContext \(args.maxContext)",
+                2)
+        }
+        // History penalties off: the sampler's probability buffer is then the
+        // model's own softcap + softmax over the vocabulary, which is exactly
+        // the distribution to score the given token against.
+        var config = GenerationConfig(maxNewTokens: 1,
+                                      temperature: 1,
+                                      topK: nil,
+                                      topP: nil,
+                                      repetitionPenalty: 1,
+                                      presencePenalty: 0,
+                                      frequencyPenalty: 0,
+                                      repeatLastN: 0,
+                                      minP: 0,
+                                      seed: args.seed)
+        try config.validate()
+        let runtime = RuntimeConfiguration(
+            expertCacheSlots: expertStreaming.configSlots,
+            rdadvisePolicy: RDAdvicePolicyMode.parse(args.rdadvise),
+            prefillChunkTokens: RuntimeConfiguration.allowedPrefillChunkTokens.last!,
+            // Scoring reads logits at every position, so the fused greedy head
+            // must not swallow them.
+            forceLogitsHead: true,
+            useMapleFlashHead: false,
+            kvPagedPolicy: kvPagedPolicy(for: args),
+            kvTopKPages: args.kvTopKPages,
+            kvPoolPagesPerLayer: args.kvPoolPages,
+            shadowPrefetchBudget: args.shadowBudget)
+        guard MTLCreateSystemDefaultDevice() != nil else {
+            return errored(stderr, "no Metal device", 1)
+        }
+        let context = try MetalContext()
+        let model = try Model.load(
+            directoryURL: modelURL,
+            device: context.device,
+            streamingMode: expertStreaming.mode,
+            expertCachePolicy: runtime.modelExpertCachePolicy,
+            integrityPolicy: args.verification)
+        let forwardRuntime = try ForwardRunnerFactory.make(
+            model: model,
+            context: context,
+            maxContext: args.maxContext,
+            runtimeConfiguration: runtime)
+        let scratch = try RawCompletionScratch(context: context,
+                                               vocab: model.config.vocabSize,
+                                               logitSoftcap: Float(model.config.finalLogitSoftcap))
+        let start = Date()
+        let result = try await runScoring(producer: forwardRuntime.producer,
+                                          promptIds: promptIds,
+                                          context: context,
+                                          scratch: scratch,
+                                          vocab: model.config.vocabSize,
+                                          config: config)
+        let seconds = Date().timeIntervalSince(start)
+        let line = "tokens=\(result.tokens)"
+            + " mean_nll=\(String(format: "%.6f", result.meanNLL))"
+            + " ppl=\(String(format: "%.6f", result.perplexity))"
+            + " sum_nll=\(String(format: "%.6f", result.sumNLL))"
+            + " seconds=\(String(format: "%.3f", seconds))\n"
+        stdout.write(Data(line.utf8))
+        return RunResult(exitCode: 0)
+    } catch is CancellationError {
+        stdout.write(Data("\n".utf8))
+        return RunResult(exitCode: 130)
+    } catch {
+        return errored(stderr, "\(error)", 1)
+    }
 }
 
 func emptyResponseLimitNotice(reason: StopReason, hasVisibleText: Bool,
